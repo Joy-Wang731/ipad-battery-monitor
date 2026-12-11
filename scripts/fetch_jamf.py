@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def load_config(path=None):
     """讀 config.json（學校名稱、分車、門檻），並設定下面會用到的全域值。"""
-    global CFG, TPE, LOW, CRITICAL, NIGHT_FULL, STALE_HOURS, HISTORY_DAYS, NIGHT_START, NIGHT_END, CARTS, OTHER
+    global CFG, TPE, LOW, CRITICAL, NIGHT_FULL, STALE_HOURS, HISTORY_DAYS, NIGHT_START, NIGHT_END, CARTS, NUMBER_CARTS, CART_LABELS, OTHER
     CFG = json.load(open(path or os.path.join(ROOT, "config.json"), encoding="utf-8"))
     th = CFG.get("thresholds", {})
     LOW = th.get("low", 50)                  # 低於這個百分比 → 需要追蹤
@@ -48,7 +48,35 @@ def load_config(path=None):
     NIGHT_START = hm(CFG.get("night", {}).get("start", "00:00"))
     NIGHT_END = hm(CFG.get("night", {}).get("end", "07:30"))
     # 依 Jamf 使用者名稱（或裝置名稱）裡的代號分車
-    CARTS = [(c["prefix"].upper(), c["label"], c.get("kind", "student")) for c in CFG.get("carts", [])]
+    # 南美國小微調：carts 是字母代號（NMPS-A/B/C/T），numberCarts 是數字範圍（D車到N車）。
+    # 字母代號的別名是代號最後一段，例如 NMPS-A 的別名是 A，可認 A01 這種寫法。
+    CARTS = []
+    for c in CFG.get("carts", []):
+        prefix = (c.get("prefix") or "").upper()
+        if not prefix:
+            continue
+        aliases = [prefix]
+        alias = prefix.split("-")[-1]
+        if alias and alias != prefix:
+            aliases.append(alias)
+        for a in c.get("aliases", []):
+            if str(a).upper() not in aliases:
+                aliases.append(str(a).upper())
+        CARTS.append((tuple(aliases), c["label"], c.get("kind", "student")))
+    NUMBER_CARTS = [
+        (int(c["min"]), int(c["max"]), c["label"], c.get("kind", "student"))
+        for c in CFG.get("numberCarts", [])
+        if "min" in c and "max" in c
+    ]
+    # 網頁顯示的車子順序：config.json 的 cartOrder 優先，否則字母車、數字車、老師機依序
+    order = CFG.get("cartOrder") or []
+    labels = [label for _, label, _ in CARTS]
+    labels += [label for _, _, label, _ in NUMBER_CARTS]
+    # 老師機（kind=teacher）排在最後，cartOrder 已有此順序時以 cartOrder 為準
+    if order:
+        CART_LABELS = [x for x in order if x in labels] + [x for x in labels if x not in order]
+    else:
+        CART_LABELS = labels
     OTHER = CFG.get("otherLabel", "其他")
     return CFG
 
@@ -140,12 +168,28 @@ def iso(t):
 
 
 def classify(username: str, name: str):
-    for key in (username, name):
-        key = (key or "").upper()
-        for prefix, label, kind in CARTS:
-            if re.search(rf"(^|[-_]){re.escape(prefix)}[-_]", key):
-                m = re.search(r"-(\d+)\s*$", key)
-                return prefix, label, kind, (int(m.group(1)) if m else None)
+    """南美國小版分車：先認字母代號，再認數字範圍。
+    支援 NMPS-C29（無連字號）、iPad 003（空格）、NMPS-A-01（有連字號）三種寫法。
+    字母代號優先，避免 NMPS-C29 被結尾數字 29 誤分到 D車。
+    """
+    keys = [(k or "").upper() for k in (username, name)]
+    # 第一階段：字母代號（NMPS-A/B/C/T，或 A/B/C/T）
+    for key in keys:
+        for aliases, label, kind in CARTS:
+            # 長的代號先試，避免 NMPS-A 被 A 搶先（雖然結果相同，仍以長代號為準）
+            for prefix in sorted(aliases, key=len, reverse=True):
+                m = re.search(rf"(?:^|[-_]){re.escape(prefix)}[-_ ]?(\d+)\s*$", key)
+                if m:
+                    return prefix, label, kind, int(m.group(1))
+    # 第二階段：數字範圍（D車到N車），取名稱結尾數字
+    for key in keys:
+        m = re.search(r"(\d+)\s*$", key)
+        if not m:
+            continue
+        num = int(m.group(1))
+        for lo, hi, label, kind in NUMBER_CARTS:
+            if lo <= num <= hi:
+                return "NUMBER", label, kind, num - lo + 1
     return "OTHER", OTHER, "other", None
 
 
@@ -381,7 +425,7 @@ def main():
         "school": CFG.get("school", {}),
         "thresholds": {"low": LOW, "critical": CRITICAL, "nightFull": NIGHT_FULL, "staleHours": STALE_HOURS,
                        "nightStart": "%02d:%02d" % NIGHT_START, "nightEnd": "%02d:%02d" % NIGHT_END},
-        "carts": [label for _, label, _ in CARTS] + [OTHER],
+        "carts": list(CART_LABELS) + [OTHER],
         # 詳情窗「到 Jamf 排查」按鈕用：只放主機網址（登入仍需網管自己輸入帳密），不放任何帳密
         "jamfUrl": (CFG.get("jamfConsoleUrl") or os.environ.get("JAMF_URL") or "").rstrip("/"),
         "summary": summarize(devices),
